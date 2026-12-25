@@ -118,7 +118,7 @@
 
         <!-- GPS 自動偵測模式 -->
         <div class="drive-area" id="drive-area" hidden>
-            <button id="btn-drive" class="btn-drive">開始行車模式</button>
+            <button id="btn-drive" class="btn-drive">我要出發</button>
             <div id="drive-status" class="drive-status"></div>
         </div>
 
@@ -183,12 +183,13 @@
         const FIELD = new URLSearchParams(location.search).get('test') === 'gps';      // 上山實地測試：用真的 GPS，並記錄過程
 
         // 兩種模式：手動（按按鈕，預設）、GPS 自動偵測。選過會記在這支手機上，畫面最下方可以切換
-        let MODE = localStorage.getItem('roadalert_mode') === 'auto' ? 'auto' : 'manual';
+        let MODE = localStorage.getItem('roadalert_mode2') === 'manual' ? 'manual' : 'auto';      // 一打開就是自動；自己切換成手動的人才記住手動
         let gpsFallback = false;          // GPS 自動偵測模式但定位不能用：這趟暫時改用手動按鈕
         let gpsBadSince = 0;              // 從什麼時候開始定位一直不準
         let manualTrip = false;           // 這趟已經手動按過：不再用 GPS 登記，避免同一台車算成兩台
         const BAD_GPS_MS = 20000;         // 定位不準超過 20 秒，就改用手動按鈕
-        const useButtons = () => MODE === 'manual' || gpsFallback;
+        let tempManual = false;           // 抓不到位置：只有這一趟改用手動按鈕
+        const useButtons = () => MODE === 'manual' || tempManual;
 
         const app = initializeApp(firebaseConfig);
         const rtdb = getDatabase(app);
@@ -199,7 +200,7 @@
 
         // ---------- 設定 ----------
         const ALERT_MS = 5 * 60 * 1000;     // 手動警示 5 分鐘
-        const STALE_MS = 8 * 60 * 1000;     // GPS 車輛 8 分鐘沒消息才移除（開完全程最多約 5 分鐘）
+        const STALE_MS = 5 * 60 * 1000;     // GPS 車輛 5 分鐘沒消息就移除（和手動一樣久）
         const CORRIDOR = 50;                // 離道路 50 公尺內都算在路上
         const END_ZONE = 40;                // 兩頭 40 公尺內算「路口」
         const ZONE_RADIUS = 60;             // 離路口 60 公尺內（例如停車場）也算在路口
@@ -268,13 +269,13 @@
         let zhVoice = null;
         function pickVoice() {
             const vs = window.speechSynthesis.getVoices();
-            zhVoice = vs.find(v => v.lang === 'zh-TW' && v.localService) || vs.find(v => v.lang === 'zh-TW') || null;
+            zhVoice = vs.find(v => /^zh[-_]TW/i.test(v.lang) && /美佳|mei-?jia/i.test(v.name)) || null;      // 女聲「美佳」；沒有的話用手機預設的中文聲音（和舊版一樣）
         }
         if ('speechSynthesis' in window) { pickVoice(); window.speechSynthesis.onvoiceschanged = pickVoice; }
         function speak(text) {
             log('語音：' + text);
             if (!('speechSynthesis' in window)) return;
-            window.speechSynthesis.cancel();
+            if (window.speechSynthesis.speaking || window.speechSynthesis.pending) window.speechSynthesis.cancel();
             const speech = new SpeechSynthesisUtterance(text);
             speech.lang = 'zh-TW';
             if (zhVoice) speech.voice = zhVoice;
@@ -352,7 +353,7 @@
         const loadStart = Date.now();
         let prevTotal = null;            // 上一次的車數，用來判斷要不要播報
         let suppressUntil = 0;           // 自己剛操作完的幾秒內，不播報自己造成的變化
-        let prevConflict = false;
+        let prevConflict = false, conflictSince = 0;
         let lastExpireCheck = 0;
         const removedStale = new Set();
         let curDir = null;
@@ -360,7 +361,8 @@
         let driveOn = false, watchId = null, wakeLock = null;
         const me = { zone: null, origin: null, registered: false, dir: null, s: null, trendS: null,
                      lastWrite: 0, lastWrittenS: null, arrivedAt: 0, waitingFor: null, accuracy: null, gpsMsg: '',
-                     zoneHits: 0, zoneSince: 0, lastFix: null, lastFixAt: 0, needCheck: false, goSaidZone: null, goSaidAt: 0 };
+                     zoneHits: 0, zoneSince: 0, lastFix: null, lastFixAt: 0, needCheck: false,
+                     p: null, anchor: null, claimNo: 0, sent: false, left: false, goAt: 0, pendingSince: 0, netSaid: false };
 
         const myId = (() => {
             const store = TEST ? sessionStorage : localStorage;   // 測試時每個分頁算一台車
@@ -495,8 +497,8 @@
             // 行車中斷線超過 5 秒：用語音提醒一次（短暫斷一下不吵人）
             if (driveOn && offline && loaded && !offlineSpoken && offlineSince && Date.now() - offlineSince > 5000) {
                 offlineSpoken = true;
-                if (!me.registered && (me.zone === 'bottom' || me.zone === 'top')) { me.needCheck = true; me.goSaidZone = null; }
-                speak("連線中斷，無法確認路況，請自己注意對向來車");
+                if (!me.registered && (me.zone === 'bottom' || me.zone === 'top')) me.needCheck = true;
+                speak(me.left ? SAY.noNetRoad : SAY.noNetWait);
             }
 
             if (offline || !loaded) {
@@ -517,15 +519,22 @@
 
             const { up, down } = st.total;
             const conflict = up > 0 && down > 0;
+            // 兩頭同時按時，後到的那台會馬上退讓：等 1 秒多還在，才當作真的對向有車
+            if (!conflict) conflictSince = 0;
+            else if (!conflictSince) conflictSince = Date.now();
+            if (conflict && prevTotal && !prevConflict && Date.now() - conflictSince < 1200) { setTimeout(render, 1250); renderDrive(); return; }
+            if (conflict && me.registered && !me.left) { yieldWay(); render(); return; }      // 我還在路口：讓對方先走
             const tripOn = myTripValid(st);
+            const starting = me.registered && !me.left;     // 按了「我要出發」，還在路口
+            const busyMe = driveOn && (me.registered || me.waitingFor || me.needCheck);   // 我正要走或在等：不用再播報別人的
             const onRoad = me.registered || tripOn;      // 這支手機的車在路上
 
             // 語音播報：某個方向的車變多時（自己剛操作的不算）
             if (prevTotal) {
                 if (conflict && !prevConflict) {
-                    if (onRoad) speak("注意！對向有車，請停下並退回路口");
-                    else if (Date.now() > suppressUntil) speak("對向有車，請等候");
-                } else if (!conflict && Date.now() > suppressUntil) {
+                    if (onRoad) speak(SAY.stop);
+                    else if (!busyMe && Date.now() > suppressUntil) speak("對向有車，請等候");
+                } else if (!conflict && !busyMe && Date.now() > suppressUntil) {
                     for (const dir of ['up', 'down']) {
                         if (st.total[dir] > prevTotal[dir]) speak(carText(st.total[dir], true) + dirWord(dir) + "，" + waitText(dir));
                     }
@@ -543,7 +552,7 @@
                 put('bg', 'className', 'green no-car');
                 put('badge', 'textContent', "");
                 put('status-text', 'textContent', "道路暢通");
-                put('info-text', 'textContent', (driveOn && !gpsFallback) ? "行車模式已開啟，到路口會自動偵測" : (useButtons() ? "請選擇行進方向" : "要上下山時，按下面的按鈕"));
+                put('info-text', 'textContent', useButtons() ? "請選擇行進方向" : driveOn ? "" : "到路口再按「我要出發」");
                 put('detail-text', 'textContent', "");
                 $('publish-time').hidden = true;
                 $('timer').hidden = true;
@@ -566,6 +575,12 @@
                         put('status-text', 'textContent', "對向有車");
                         put('info-text', 'textContent', "請在路口等候");
                     }
+                } else if (starting) {
+                    // 自己要出發：送到了才變綠色「可以出發」
+                    curDir = me.dir;
+                    put('bg', 'className', me.sent ? 'green' : 'red');
+                    put('status-text', 'innerHTML', me.sent ? "可以出發" : "請等一下");
+                    put('info-text', 'textContent', me.sent ? "對向沒有車" : "正在通知大家…");
                 } else {
                     curDir = up > 0 ? 'up' : 'down';
                     put('bg', 'className', 'red');
@@ -581,7 +596,7 @@
                 }
                 put('detail-text', 'textContent', conflict ? "" : parts.join('・'));
 
-                if (st.m && !conflict) {
+                if (st.m && !conflict && !starting) {
                     put('publish-time', 'textContent', "發布時間：" + String(st.m.publish_time || ''));
                     $('publish-time').hidden = false;
                     const remaining = Math.max(0, Math.round((Number(st.m.expire_time) - now()) / 1000));
@@ -643,6 +658,9 @@
                     setMyTrip(null);
                     suppressUntil = 0;
                     speak("對向已經有車，請等候");
+                } else if (roadState().gps[opposite(dir)] > 0) {
+                    tapLockUntil = 0; $('btn-clear').onclick();      // 同一瞬間對向先出發了：取消自己的，改成等
+                    speak("對向已經有車，請等候");
                 } else if (isFollow) {
                     speak("跟車" + dirWord(dir) + "，已延長警示，可出發");
                 } else {
@@ -682,60 +700,90 @@
             if (document.visibilityState === 'visible' && driveOn) requestWakeLock();
         });
 
+        // 長輩聽到的話，全部集中在這裡
+        const SAY = {
+            go: "對向沒有車，可以出發",
+            wait: "請等一下，對向有車",
+            stop: "對向有車，請停車",
+            idle: "你還沒出發，要走的時候請再按一次",
+            noNetWait: "網路不通，請先不要出發",
+            noNetRoad: "網路不通，請小心對向來車",
+            noGps: "抓不到位置，請切換成手動模式",
+            noGpsRoad: "抓不到位置，到了請按已通過",
+            arrived: "已經到了",
+            cancelled: "已經取消"
+        };
+        const IDLE_MS = 60000;       // 說了可以出發，超過 1 分鐘沒動就取消
+        const STAY_MS = 20000;       // 已經在終點附近，停了 20 秒也算到了（沒停在正中間的人）
+        const ACK_MS = 5000;         // 通知 5 秒還沒送到，就提醒網路不通
+        const ARRIVE_M = 12;         // 離終點 12 公尺內才算到
+
+        // 對向有幾台車（不算自己這支手機）
+        function oncoming(dir) {
+            const st = roadState(), o = opposite(dir);
+            return st.man[o] + clusterCount(st.fresh[o].filter(v => v.id !== myId));
+        }
+
+        // 按「我要出發」：抓位置 → 知道在哪個路口 → 通知大家 → 送到了才說可以出發
         function startDrive() {
             driveOn = true;
-            speak("行車模式已開啟");          // 同時讓 iPhone 允許之後的語音
+            if ('speechSynthesis' in window) { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; window.speechSynthesis.speak(u); }   // 讓 iPhone 允許之後的語音
             requestWakeLock();
+            if (!connected) { offlineSpoken = true; me.needCheck = true; speak(SAY.noNetWait); }      // 連上後會自動再確認一次
             gpsBadSince = Date.now();          // 還沒拿到準確的位置前，都算「不準」
             if (TEST && $('sim-on').checked) {
                 me.gpsMsg = '';
                 simFeed();
             } else if (!('geolocation' in navigator)) {
-                me.gpsMsg = "這支手機不支援定位";
                 setFallback(true);
             } else {
-                me.gpsMsg = "正在取得位置…";
-                watchId = navigator.geolocation.watchPosition(onFix, onGeoError,
-                    { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
+                me.gpsMsg = "正在抓位置…";
+                watchId = navigator.geolocation.watchPosition(onFix, onGeoError, { enableHighAccuracy: true, maximumAge: 2000, timeout: 20000 });
             }
             render();
         }
 
-        function stopDrive() {
+        // 結束這一趟：到了、取消、沒出發都走這裡
+        function stopDrive(text) {
             driveOn = false;
             if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
             unregister();
-            Object.assign(me, { zone: null, origin: null, trendS: null, waitingFor: null, s: null, gpsMsg: '',
-                                zoneHits: 0, lastFix: null, needCheck: false, goSaidZone: null });
+            Object.assign(me, { zone: null, origin: null, trendS: null, waitingFor: null, s: null, p: null, anchor: null, gpsMsg: '',
+                                zoneHits: 0, lastFix: null, needCheck: false });
             gpsFallback = false; gpsBadSince = 0; manualTrip = false;
-            if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
-            speak("行車模式已關閉");
+            if (wakeLock && !FIELD) { wakeLock.release().catch(() => {}); wakeLock = null; }
+            suppressUntil = Date.now() + 4000;
+            if (text) speak(text);
             render();
         }
 
-        $('btn-drive').onclick = () => driveOn ? stopDrive() : startDrive();
+        $('btn-drive').onclick = () => {
+            if (!driveOn) startDrive();
+            else if (gpsFallback && !me.registered) { tempManual = true; stopDrive(''); }      // 抓不到位置 → 這一趟改用手動按鈕
+            else stopDrive(gpsFallback ? '' : SAY.cancelled);
+        };
 
         function onFix(pos) {
             const acc = pos.coords.accuracy;
             me.accuracy = acc;
             setTimeout(() => logFix(pos.coords.latitude, pos.coords.longitude, acc), 0);      // 等下面判斷完在哪一段再記
             if (acc > MIN_ACCURACY) {
-                me.gpsMsg = `GPS 訊號不佳（誤差約 ${Math.round(acc)} 公尺）`;
+                me.gpsMsg = "位置還不準，再等一下…";
                 if (!gpsBadSince) gpsBadSince = Date.now();
                 checkBadGps();
                 render(); return;
             }
             me.gpsMsg = '';
             gpsBadSince = 0;
-            if (gpsFallback && !manualTrip) setFallback(false);   // 定位恢復了，而且這趟還沒手動按：換回自動
+            if (gpsFallback) setFallback(false);       // 又抓到位置了
             me.lastFix = [pos.coords.latitude, pos.coords.longitude];
             me.lastFixAt = Date.now();
             handleLocation(...me.lastFix);
         }
 
         function onGeoError(err) {
-            me.gpsMsg = (err.code === 1) ? "沒有定位權限，請到手機設定允許瀏覽器使用位置" : "暫時取不到位置，重試中…";
-            if (Date.now() - lastErrLog > 10000) { lastErrLog = Date.now(); log('GPS 錯誤：' + me.gpsMsg); }
+            me.gpsMsg = (err.code === 1) ? "沒有定位權限，請到手機設定允許瀏覽器使用位置" : "正在抓位置…";
+            if (Date.now() - lastErrLog > 10000) { lastErrLog = Date.now(); log('GPS 錯誤：' + me.gpsMsg + '（' + err.code + '）'); }
             if (!gpsBadSince) gpsBadSince = Date.now();
             if (err.code === 1) setFallback(true); else checkBadGps();
             render();
@@ -752,168 +800,174 @@
 
             const prev = me.zone;
             if (prev === zone) me.zoneHits++; else { me.zoneHits = 1; me.zoneSince = Date.now(); }
-            me.zone = zone;
-            me.s = p.s;
+            me.zone = zone; me.s = p.s; me.p = p;
+            // 移動超過 15 公尺才算真的有動（GPS 自己會飄）
+            const xy = toXY(lat, lng);
+            if (!me.anchor || Math.hypot(xy[0] - me.anchor.xy[0], xy[1] - me.anchor.xy[1]) > 15) me.anchor = { xy, t: Date.now() };
 
-            if (!me.registered) {
-                if (zone === 'bottom' || zone === 'top') {
-                    me.origin = zone;
-                    me.trendS = null;
-                    if (prev !== zone && Date.now() - me.arrivedAt > 120000) announceEntrance(zone);
-                } else if (zone === 'road') {
-                    let dir = null;
-                    if (me.origin === 'bottom') dir = 'up';
-                    else if (me.origin === 'top') dir = 'down';
-                    else if (me.trendS === null) me.trendS = p.s;          // 在路中間才打開：看往哪邊移動
-                    else if (Math.abs(p.s - me.trendS) >= 15) dir = p.s > me.trendS ? 'up' : 'down';
-                    // 停在路口時 GPS 會自己飄：要連續幾次都在路上，而且離路口夠遠，才算真的開上路
-                    const sure = me.zoneHits >= 3 || (me.zoneHits >= 2 && Date.now() - me.zoneSince > 5000);
-                    const margin = Math.min(50, Math.max(15, me.accuracy || 0));
-                    const inside = me.origin === 'bottom' ? p.s : me.origin === 'top' ? ROAD_LEN - p.s : Infinity;
-                    if (dir && sure && inside >= END_ZONE + margin && !manualTrip) register(dir);
-                } else {
-                    me.origin = null; me.trendS = null; me.waitingFor = null;
-                }
-            } else {
-                const arrived = (me.dir === 'up' && zone === 'top') || (me.dir === 'down' && zone === 'bottom');
-                const backedOut = (me.dir === 'up' && zone === 'bottom') || (me.dir === 'down' && zone === 'top');
-                if ((arrived || backedOut) && me.zoneHits < 2) {
-                    // 只有一次可能是飄過去的，再確認一次
-                } else if (arrived) {
-                    unregister(); me.arrivedAt = Date.now(); me.origin = zone;
-                    speak("已抵達" + (zone === 'top' ? PLACE.top : PLACE.bottom) + "，自動解除警示");
-                } else if (backedOut) {
-                    unregister(); me.origin = zone;
-                    speak("已退回路口，自動解除警示");
-                } else if (zone === 'away' && me.zoneHits < 3) {
-                    // 同上：連續 3 次都離開道路才算
-                } else if (zone === 'away') {
-                    unregister(); me.origin = null;
-                    speak("已離開路段，自動解除警示");
-                } else {
-                    writeMe(false);
-                }
+            if (me.registered) { checkTrip(); render(); return; }
+            if (zone === 'bottom' || zone === 'top') {
+                me.origin = zone; me.trendS = null;
+                if (prev !== zone && !me.waitingFor && !me.needCheck) depart(zone === 'bottom' ? 'up' : 'down');
+            } else if (zone === 'road') {
+                // 備用：還在等、或在半路才按，但車子已經開在路上 → 直接通知大家
+                let dir = null;
+                if (me.origin === 'bottom') dir = 'up';
+                else if (me.origin === 'top') dir = 'down';
+                else if (me.trendS === null) me.trendS = p.s;
+                else if (Math.abs(p.s - me.trendS) >= 15) dir = p.s > me.trendS ? 'up' : 'down';
+                const sure = me.zoneHits >= 3 || (me.zoneHits >= 2 && Date.now() - me.zoneSince > 3000);
+                const inside = me.origin === 'bottom' ? p.s : me.origin === 'top' ? ROAD_LEN - p.s : Infinity;
+                if (dir && sure && inside >= END_ZONE + 5) claim(dir, true);
+            } else if (me.zoneHits >= 3) {
+                me.origin = null; me.trendS = null; me.waitingFor = null; me.needCheck = false;
             }
             render();
         }
 
-        // 到了路口：告訴我現在能不能出發
-        function announceEntrance(zone) {
-            // 路況還不能確認時，絕對不能說「可以出發」；等連上了再報一次
+        // 在路口準備出發
+        function depart(dir) {
+            // 路況還不能確認時，絕對不能說可以出發；等連上了再來一次（renderDrive 會再叫）
             if (!roadReady()) {
+                if (!me.needCheck && !connected) { offlineSpoken = true; speak(SAY.noNetWait); }
                 me.needCheck = true;
-                me.goSaidZone = null;
-                if (!connected) { offlineSpoken = true; speak("連線中斷，無法確認路況，請自己注意對向來車"); }
                 return;
             }
             me.needCheck = false;
-            const dir = zone === 'bottom' ? 'up' : 'down';
-            const n = roadState().total[opposite(dir)];
-            if (n > 0) {
+            if (oncoming(dir) > 0) {
+                if (!me.waitingFor) speak(SAY.wait);
                 me.waitingFor = opposite(dir);
-                me.goSaidZone = null;
-                const howMany = (n <= 1) ? "有車" : "有" + carText(n, true).replace("車", "台車");   // 有車／有兩台車／有多台車
-                speak(`對向${howMany}${dirWord(opposite(dir))}，請在${PLACE[zone]}等候`);
-            } else {
-                me.waitingFor = null;
-                // GPS 在路口飄進飄出時，一分鐘內不重複唸
-                if (me.goSaidZone === zone && Date.now() - me.goSaidAt < 60000) return;
-                me.goSaidZone = zone; me.goSaidAt = Date.now();
-                speak("目前沒有對向來車，可以出發");
+                return;
             }
+            me.waitingFor = null;
+            claim(dir, false);
         }
 
-        function register(dir) {
-            me.registered = true;
-            me.dir = dir;
-            me.waitingFor = null;
+        // 通知大家。moving：已經開在路上了，不用再說可不可以出發
+        function claim(dir, moving) {
+            const no = ++me.claimNo;
+            const mine = () => me.registered && me.claimNo === no;
+            Object.assign(me, { registered: true, dir, sent: false, left: moving, waitingFor: null, needCheck: false, goAt: 0 });
             suppressUntil = Date.now() + 4000;
-            writeMe(true);
-            if (!connected) { offlineSpoken = true; speak("連線中斷，沒有通知到大家，請自己注意對向來車"); }
-            else if (roadState().total[opposite(dir)] > 0) speak("注意！對向有車，請停下並退回路口");
-            else speak("已自動通知大家，你正開車" + dirWord(dir));
+            writeMe(true).then((ok) => {
+                if (!mine()) return;
+                if (!ok) { stopDrive(SAY.noNetWait); return; }
+                me.sent = true; me.goAt = Date.now();
+                // 伺服器照先後順序處理：送到時對向已經有車，就是對方先，我等
+                if (!me.left) { if (oncoming(dir) > 0) yieldWay(); else speak(SAY.go); }
+                render();
+            });
+            setTimeout(() => { if (mine() && !me.sent && !me.left) speak(SAY.noNetWait); }, ACK_MS);
         }
+
+        // 還在路口就發現對向有車：取消自己的通知，改成等
+        function yieldWay() {
+            const o = opposite(me.dir);
+            unregister();
+            me.waitingFor = o;
+            speak(SAY.wait);
+        }
+
+        // 已經通知大家之後：開走了沒？到了沒？
+        function checkTrip() {
+            if (!driveOn || !me.registered || !me.p) return;
+            const up = me.dir === 'up', dest = up ? 'top' : 'bottom', home = up ? 'bottom' : 'top', p = me.p;
+            const t = Date.now(), still = t - me.anchor.t;
+            const twice = me.zoneHits >= 2 || t - me.lastFixAt > 4000;      // 只有一次可能是飄過去的；有些手機停車後不再回報，用最後的位置
+            if (me.zone === 'away') {
+                if (me.zoneHits >= 3) stopDrive(SAY.cancelled);
+            } else if (!me.left) {
+                const inside = up ? p.s : ROAD_LEN - p.s;
+                if (inside >= END_ZONE + 5 && twice) { me.left = true; writeMe(true); }
+                else if (me.sent && !gpsFallback && still > IDLE_MS && t - me.goAt > IDLE_MS) stopDrive(SAY.idle);
+                else writeMe(false);
+            } else if (me.zone === dest) {
+                const close = (up ? ROAD_LEN - p.s : p.s) <= ARRIVE_M || (up ? p.dTop : p.dBottom) <= ARRIVE_M;
+                if ((close && twice) || (!gpsFallback && still > STAY_MS)) stopDrive(SAY.arrived);
+                else writeMe(false);
+            } else if (me.zone === home) {
+                if (twice) stopDrive(SAY.cancelled);
+            } else writeMe(false);
+        }
+        setInterval(checkTrip, 2000);
 
         function unregister() {
             if (me.registered) remove(myRef);
-            me.registered = false;
+            me.registered = false; me.sent = false; me.left = false; me.pendingSince = 0; me.netSaid = false;
             me.dir = null;
         }
 
+        // 回傳有沒有送到
         function writeMe(force) {
-            if (!me.registered || me.s === null) return;
+            if (!me.registered || me.s === null) return Promise.resolve(false);
             const t = Date.now();
-            if (!force && t - me.lastWrite < WRITE_MIN_MS && Math.abs(me.s - me.lastWrittenS) < 10) return;
+            if (!force && t - me.lastWrite < WRITE_MIN_MS && Math.abs(me.s - me.lastWrittenS) < 10) return Promise.resolve(true);
             me.lastWrite = t;
             me.lastWrittenS = me.s;
-            const sent = set(myRef, { dir: me.dir, s: Math.round(me.s), ts: serverTimestamp() });
-            if (FIELD) sent.then(() => { const sec = (Date.now() - t) / 1000; if (force || sec > 3) log(`通知已送達（花 ${sec.toFixed(1)} 秒）`); }, (e) => log('通知送不出去：' + e.message));
+            if (!me.pendingSince) me.pendingSince = t;
+            return set(myRef, { dir: me.dir, s: Math.round(me.s), ts: serverTimestamp() }).then(() => {
+                if (me.lastWrite === t) me.pendingSince = 0; else if (me.pendingSince) me.pendingSince = Date.now();
+                const sec = (Date.now() - t) / 1000; if (force || sec > 3) log(`通知已送達（花 ${sec.toFixed(1)} 秒）`);
+                return true;
+            }, (e) => { log('通知送不出去：' + e.message); return false; });
         }
 
-        // 停在路上時也要定時回報，不然 8 分鐘後會被當成已離開
-        // 定位壞掉時就不再回報，紀錄 8 分鐘後自動失效，不會一直卡在路上
-        setInterval(() => { if (driveOn && me.registered && !gpsFallback && Date.now() - me.lastWrite > HEARTBEAT_MS) writeMe(true); }, 5000);
+        // 停在路上時也要定時回報，不然 8 分鐘後會被當成已離開；抓不到位置時就不再回報，紀錄會自動失效
+        setInterval(() => {
+            if (!driveOn || !me.registered) return;
+            if (!gpsFallback && Date.now() - me.lastWrite > HEARTBEAT_MS) writeMe(true);
+            if (me.left && connected && me.pendingSince && Date.now() - me.pendingSince > ACK_MS + 3000 && !me.netSaid) { me.netSaid = true; speak(SAY.noNetRoad); }
+        }, 2000);
 
-        // 定位不能用 → 這趟暫時改用手動按鈕（設定還是 GPS 自動偵測模式，下次打開會再試）
+        // 抓不到位置：在路口 → 請他切換成手動；已經在路上 → 到了自己按「已通過」
         function setFallback(on) {
             if (on === gpsFallback) return;
             gpsFallback = on;
-            if (on) speak(me.registered ? "定位不到，到了請按結束行車模式" : "定位不到，請改用按鈕");
+            if (on) speak(me.registered ? SAY.noGpsRoad : SAY.noGps);
             render();
         }
         function checkBadGps() {
             if (driveOn && !gpsFallback && gpsBadSince && Date.now() - gpsBadSince > BAD_GPS_MS) setFallback(true);
         }
         setInterval(checkBadGps, 2000);
-        // 有些手機停車後就不再回報位置：到了路口卻等不到第二次定位時，用最後的位置確認
-        setInterval(() => {
-            if (driveOn && me.registered && !me.gpsMsg && me.lastFix && (me.zone === 'bottom' || me.zone === 'top')
-                && me.zoneHits < 2 && Date.now() - me.lastFixAt > 4000) handleLocation(...me.lastFix);
-        }, 2000);
 
         // 畫面最下方：切換模式（按了會再確認一次）
         $('mode-switch').onclick = () => {
+            if (tempManual) { tempManual = false; render(); return; }
             const to = MODE === 'auto' ? 'manual' : 'auto';
             const ok = confirm(to === 'auto'
-                ? "要切換成 GPS 自動偵測模式嗎？\n開車時手機會自動通知大家，不用按上山、下山。"
+                ? "要切換成 GPS 自動偵測模式嗎？\n到路口按一次「我要出發」，手機會通知大家，到了會自動解除。"
                 : "要切換成手動模式嗎？\n之後用「我要上山」「我要下山」按鈕通知大家。");
             if (!ok) return;
-            if (driveOn) stopDrive();
+            if (driveOn) stopDrive('');
             MODE = to;
-            localStorage.setItem('roadalert_mode', to);
+            localStorage.setItem('roadalert_mode2', to);
             render();
         };
+        $('btn-clear').addEventListener('click', () => { if (!myTrip && tempManual) { tempManual = false; render(); } });      // 手動這一趟結束，下次還是自動
 
-        function renderDrive(st) {
-            $('drive-area').hidden = MODE !== 'auto' || (!connected && !driveOn);
-            put('mode-switch', 'textContent', MODE === 'auto' ? "切換成手動模式" : "切換成GPS自動偵測模式");
-            const btn = $('btn-drive');
-            put('btn-drive', 'textContent', driveOn ? "結束行車模式" : "開始行車模式");
-            btn.classList.toggle('on', driveOn);
-
-            let msg;
-            if (!driveOn) {
-                msg = "開啟行車模式，到路口會自動偵測並通知大家";
-            } else if (me.gpsMsg) {
-                msg = me.gpsMsg + (!gpsFallback ? "" : me.registered ? "。到了請按「結束行車模式」" : "，請改用上面的按鈕");
-            } else if (me.registered) {
-                msg = `你正開車${dirWord(me.dir)}，已自動通知大家（${Math.round(me.s)} / ${Math.round(ROAD_LEN)} 公尺）`;
-            } else if (me.zone === 'bottom' || me.zone === 'top') {
-                msg = `你在${PLACE[me.zone]}路口`;
-                // 原本在等對向車，現在通過了
-                if (me.needCheck && roadReady()) announceEntrance(me.zone);
-                if (me.waitingFor && roadReady() && st.total[me.waitingFor] === 0) {
-                    me.waitingFor = null;
-                    speak("對向車已通過，可以出發");
-                }
-                if (me.waitingFor) msg += "，請等對向車通過";
-            } else if (me.zone === 'road') {
-                msg = "你在路上，正在判斷方向…";
-            } else if (me.zone === 'away') {
-                msg = "你目前不在這條路附近";
-            } else {
-                msg = "正在取得位置…";
+        function renderDrive() {
+            // 等到可以走了 → 自動再試一次
+            if (driveOn && !me.registered && roadReady() && (me.zone === 'bottom' || me.zone === 'top')) {
+                const dir = me.zone === 'bottom' ? 'up' : 'down';
+                if (me.needCheck || (me.waitingFor && oncoming(dir) === 0)) { setTimeout(() => { if (driveOn && !me.registered && (me.needCheck || me.waitingFor)) { depart(dir); render(); } }, 0); }
             }
+            const needSwitch = driveOn && gpsFallback && !me.registered;
+            $('drive-area').hidden = MODE !== 'auto' || tempManual;
+            put('mode-switch', 'textContent', useButtons() ? "切換成GPS自動偵測模式" : "切換成手動模式");
+            $('mode-switch').hidden = needSwitch;
+            put('btn-drive', 'textContent', !driveOn ? "我要出發" : needSwitch ? "切換成手動模式" : gpsFallback ? "已通過" : "取消");
+            $('btn-drive').classList.toggle('on', driveOn && !gpsFallback);
+
+            let msg = '';
+            if (!driveOn) msg = '';
+            else if (gpsFallback) msg = me.registered ? SAY.noGpsRoad : (me.gpsMsg.startsWith('沒有定位') ? me.gpsMsg : SAY.noGps);
+            else if (me.registered) msg = me.left ? `你正開車${dirWord(me.dir)}` : '';
+            else if (me.waitingFor) msg = SAY.wait;
+            else if (me.gpsMsg) msg = me.gpsMsg;
+            else if (me.zone === 'away') msg = "你還沒到路口，到了會自動通知大家";
+            else if (me.zone === 'road') msg = "你在路上，正在判斷方向…";
+            else msg = connected ? "正在確認路況…" : SAY.noNetWait;
             put('drive-status', 'textContent', msg);
         }
 
