@@ -183,7 +183,7 @@
         const FIELD = new URLSearchParams(location.search).get('test') === 'gps';      // 上山實地測試：用真的 GPS，並記錄過程
 
         // 兩種模式：手動（按按鈕，預設）、GPS 自動偵測。選過會記在這支手機上，畫面最下方可以切換
-        let MODE = localStorage.getItem('roadalert_mode2') === 'manual' ? 'manual' : 'auto';      // 一打開就是自動；自己切換成手動的人才記住手動
+        let MODE = localStorage.getItem('roadalert_mode2') === 'auto' ? 'auto' : 'manual';      // 一打開就是手動；自己切換成自動的人才記住自動
         let gpsFallback = false;          // GPS 自動偵測模式但定位不能用：這趟暫時改用手動按鈕
         let gpsBadSince = 0;              // 從什麼時候開始定位一直不準
         let manualTrip = false;           // 這趟已經手動按過：不再用 GPS 登記，避免同一台車算成兩台
@@ -258,7 +258,7 @@
             $('log-clear').onclick = () => { if (confirm('要清除全部紀錄嗎？')) { logs = []; localStorage.removeItem(LOG_KEY); $('log-text').textContent = '還沒有紀錄'; } };
             log('―― 打開網頁 ――');
             document.addEventListener('visibilitychange', () => { log(document.visibilityState === 'visible' ? '畫面打開' : '畫面關掉或切到別的 App（這時收不到位置）'); if (document.visibilityState === 'visible' && !driveOn) requestWakeLock(); });
-            setTimeout(() => { if (!driveOn) requestWakeLock(); }, 0);      // 當作第二支手機的電腦：不要自己睡著
+            setTimeout(() => { if (KEEP_ON && !driveOn) requestWakeLock(); }, 0);      // 當作第二支手機的電腦：不要自己睡著
         }
 
         // 伺服器時間（不受各手機時間不準影響）
@@ -359,6 +359,7 @@
         let curDir = null;
         // 行車模式的狀態
         let driveOn = false, watchId = null, wakeLock = null;
+        const KEEP_ON = FIELD && !matchMedia('(pointer: coarse)').matches;      // 測試時只有電腦一直亮著，手機跟正式版一樣
         const me = { zone: null, origin: null, registered: false, dir: null, s: null, trendS: null,
                      lastWrite: 0, lastWrittenS: null, arrivedAt: 0, waitingFor: null, accuracy: null, gpsMsg: '',
                      zoneHits: 0, zoneSince: 0, lastFix: null, lastFixAt: 0, needCheck: false,
@@ -643,6 +644,7 @@
             suppressUntil = Date.now() + 4000;       // 自己按的，不用再唸給自己聽
             setMyTrip({ dir, at: now() });
             tripPending = true;
+            tripAwake();
             runTransaction(manualRef, (cur) => {
                 const t = now();
                 if (cur && cur.status === 'busy' && Number(cur.expire_time) > t) {
@@ -751,7 +753,7 @@
             Object.assign(me, { zone: null, origin: null, trendS: null, waitingFor: null, s: null, p: null, anchor: null, gpsMsg: '',
                                 zoneHits: 0, lastFix: null, needCheck: false });
             gpsFallback = false; gpsBadSince = 0; manualTrip = false;
-            if (wakeLock && !FIELD) { wakeLock.release().catch(() => {}); wakeLock = null; }
+            if (wakeLock && !KEEP_ON) { wakeLock.release().catch(() => {}); wakeLock = null; }
             suppressUntil = Date.now() + 4000;
             if (text) speak(text);
             render();
@@ -930,6 +932,24 @@
             if (driveOn && !gpsFallback && gpsBadSince && Date.now() - gpsBadSince > BAD_GPS_MS) setFallback(true);
         }
         setInterval(checkBadGps, 2000);
+
+        // 手動：按了上山／下山後讓螢幕保持亮著，才收得到「對向有車」；按「已通過」或滿 5 分鐘就恢復
+        let tripLock = null, tripAsking = false;
+        function tripAwake() {
+            const want = !!myTrip && now() - myTrip.at < ALERT_MS && 'wakeLock' in navigator;
+            if (want && !tripLock && !tripAsking && document.visibilityState === 'visible') {
+                tripAsking = true;
+                navigator.wakeLock.request('screen').then((l) => {
+                    tripLock = l;
+                    l.addEventListener('release', () => { if (tripLock === l) tripLock = null; });      // 切到別的 App 會被收走，回來再要一次
+                    log('螢幕保持亮著');
+                }).catch(() => { /* 省電模式或舊手機不給就算了 */ }).finally(() => { tripAsking = false; });
+            } else if (!want && tripLock) {
+                tripLock.release().catch(() => {}); tripLock = null;
+                log('螢幕恢復原本的設定');
+            }
+        }
+        setInterval(tripAwake, 1000);
 
         // 畫面最下方：切換模式（按了會再確認一次）
         $('mode-switch').onclick = () => {
